@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "release-rehearsal"
+dynamic = ["version"]
+description = "Placeholder package used to rehearse a signed release pipeline."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+dependencies = ["cryptography>=46"]
+
+[project.scripts]
+rehearsal = "rehearsal_pkg.__main__:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "rehearsal_pkg.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["rehearsal_pkg*"]
