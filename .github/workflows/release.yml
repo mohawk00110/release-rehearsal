@@ -1,14 +1,17 @@
 name: release
 
-# Tag vX.Y.Z to publish: wheel + sdist + checksums on a GitHub Release, and a container image on GHCR.
-# Immutable-release safe: every asset (wheel, sdist, checksums, SBOM) goes onto a DRAFT release, and publishing is the
+# Tag vX.Y.Z to publish: wheel + sdist + SBOM + CBOM + checksums on a GitHub Release, and a container image on GHCR.
+# Immutable-release safe: every asset (wheel, sdist, SBOMs, CBOM, checksums) goes onto a DRAFT release, and publishing is the
 # last step, so nothing is uploaded after the release is public. A published release is never changed; to fix one,
 # cut a new tag.
 # The image is scanned with Trivy (blocks on fixable HIGH or CRITICAL), gets a CycloneDX SBOM, and is signed keyless
 # (Sigstore, through GitHub's OIDC identity: no key files). Verify with the commands in README.md.
-# The wheel and sdist get signed build provenance too.
-# REHEARSAL COPY of a production release workflow: same jobs and pinned actions, placeholder package, and the
-# PyPI job removed (this repository has no PyPI publisher). Throwaway: archived after the rehearsal.
+# The wheel and sdist get signed build provenance too, plus two signed CycloneDX attestations: the package SBOM (every
+# Python package it installs) and a CBOM of the package's cryptography.
+# REHEARSAL COPY of a production release workflow: same jobs, steps and pinned actions, placeholder package, the PyPI
+# job removed (no PyPI publisher here), and the CBOM written by a small stand-in script because the real one comes from
+# the production tool. Throwaway: archived after the rehearsal.
+# Every release asset, the SBOM, CBOM and checksums file included, is covered by the provenance attestation.
 # Free on public repositories. Uses only GitHub's own CLI and first-party actions plus the built-in token (no third-party actions).
 on:
   push:
@@ -21,6 +24,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Trivy runs as a container (no third-party action). Dependabot does not track this pin: bump it when you review releases.
+  TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1
 
 jobs:
   release:
@@ -41,26 +48,78 @@ jobs:
         with:
           python-version: "3.12"
       - name: Tag must match the package version
+        id: ver
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           v=$(python -c "import rehearsal_pkg; print(rehearsal_pkg.__version__)")
           test "v$v" = "$TAG" || { echo "Tag $TAG does not match package version $v"; exit 1; }
+          echo "v=$v" >> "$GITHUB_OUTPUT"
       - name: Build
         run: |
           python -m pip install --require-hashes --no-input -r ci/requirements/build.txt
           python -m build --outdir dist .
-          (cd dist && sha256sum * > SHA256SUMS.txt)
       - name: Smoke test the wheel in a clean environment
         run: |
           python -m venv /tmp/v && /tmp/v/bin/pip install -q dist/*.whl
           /tmp/v/bin/rehearsal --version
-      - name: Sign build provenance for the wheel and sdist (keyless)
+      - name: SBOM of the Python package (CycloneDX)
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          # Trivy reads the clean environment the wheel was just installed into: the package and every package it pulls in.
+          sbom="release-rehearsal-${TAG#v}.sbom.cdx.json"
+          mkdir -p bom && chmod 777 bom && chmod -R a+rX /tmp/v
+          docker run --rm -v /tmp/v:/pkg:ro -v "$PWD/bom:/bom" "$TRIVY_IMAGE" rootfs /pkg \
+            --format cyclonedx --output "/bom/$sbom"
+          python - "bom/$sbom" <<'PY'
+          import json, sys
+          names = {c.get("name", "").lower() for c in json.load(open(sys.argv[1])).get("components", [])}
+          missing = {"release-rehearsal", "cryptography"} - names
+          sys.exit(f"SBOM is missing {sorted(missing)}" if missing else 0)
+          PY
+          cp "bom/$sbom" dist/
+      - name: CBOM of the package's cryptography (CycloneDX 1.6, stand-in generator)
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          # Stand-in: the production workflow makes this file with its own scanner. Here a short script lists the crypto
+          # library found in the package SBOM, so the attach, sign and verify steps are rehearsed the same way.
+          python - "bom/release-rehearsal-${TAG#v}.sbom.cdx.json" "dist/release-rehearsal-${TAG#v}.cbom.cdx.json" <<'PY'
+          import json, sys, uuid
+          comps = json.load(open(sys.argv[1])).get("components", [])
+          libs = [c for c in comps if c.get("name", "").lower() == "cryptography"]
+          out = {"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": f"urn:uuid:{uuid.uuid4()}", "version": 1,
+                 "components": [{"type": "cryptographic-asset", "name": c["name"], "version": c.get("version", ""),
+                                 "cryptoProperties": {"assetType": "related-crypto-material"}} for c in libs]}
+          if not out["components"]:
+              sys.exit("No crypto library found in the SBOM")
+          json.dump(out, open(sys.argv[2], "w"), indent=2)
+          PY
+      - name: Checksums for every release asset
+        run: (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+      - name: Sign build provenance for every release asset (keyless)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
             dist/*.whl
             dist/*.tar.gz
+            dist/*.cdx.json
+            dist/SHA256SUMS.txt
+      - name: Sign the package SBOM to the wheel and sdist (keyless)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+          sbom-path: dist/release-rehearsal-${{ steps.ver.outputs.v }}.sbom.cdx.json
+      - name: Sign the CBOM to the wheel and sdist (keyless)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.whl
+            dist/*.tar.gz
+          sbom-path: dist/release-rehearsal-${{ steps.ver.outputs.v }}.cbom.cdx.json
       - name: Keep the packages as a run artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -98,9 +157,6 @@ jobs:
       id-token: write           # keyless signing (Sigstore) through GitHub's OIDC identity
       attestations: write       # store the signed attestations
       artifact-metadata: write  # storage record for the image
-    env:
-      # Trivy runs as a container (no third-party action). Dependabot does not track this pin: bump it when you review releases.
-      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.76.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -127,8 +183,8 @@ jobs:
         run: |
           mkdir -p sbom && chmod 777 sbom
           docker run --rm -v "$PWD/scan:/scan:ro" -v "$PWD/sbom:/sbom" "$TRIVY_IMAGE" image --input /scan/image.tar \
-            --format cyclonedx --output /sbom/release-rehearsal.cdx.json
-          test -s sbom/release-rehearsal.cdx.json
+            --format cyclonedx --output /sbom/release-rehearsal-container.sbom.cdx.json
+          test -s sbom/release-rehearsal-container.sbom.cdx.json
       - name: Push
         id: push
         env:
@@ -153,7 +209,7 @@ jobs:
         with:
           subject-name: ${{ steps.push.outputs.name }}
           subject-digest: ${{ steps.push.outputs.digest }}
-          sbom-path: sbom/release-rehearsal.cdx.json
+          sbom-path: sbom/release-rehearsal-container.sbom.cdx.json
           push-to-registry: true
       - name: Attach the SBOM to the draft release
         env:
@@ -162,7 +218,7 @@ jobs:
         run: |
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)" = "true" \
             || { echo "Release $TAG is not a draft; assets go on before publishing."; exit 1; }
-          gh release upload "$TAG" sbom/release-rehearsal.cdx.json --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" sbom/release-rehearsal-container.sbom.cdx.json --clobber --repo "$GITHUB_REPOSITORY"
 
   publish:
     # Last step: publish the draft once every asset is on it. Runs after the container job, or right after the
